@@ -41,6 +41,7 @@ def detect_floor(values: list[float]) -> float | None:
     n = len(vs)
     vmin = vs[0]
     best: tuple[float, float] | None = None
+    # Scan gaps; medians of sorted prefixes/suffixes are O(1).
     for j in range(1, n - 5):
         lo, hi = vs[j], vs[j + 1]
         if lo <= 0:
@@ -52,7 +53,7 @@ def detect_floor(values: list[float]) -> float | None:
         if n_lo < 2 or n_hi < 8:
             continue
         high_med = vs[j + 1 + (n_hi - 1) // 2]
-        low_med = median(vs[:n_lo])
+        low_med = vs[(n_lo - 1) // 2]
         if lo > 0.25 * high_med:
             continue
         if low_med > 3.0 * vmin and lo > 5 * vmin:
@@ -64,17 +65,24 @@ def detect_floor(values: list[float]) -> float | None:
             best = (score, (lo * hi) ** 0.5)
     if best:
         return best[1]
+    # Interleaved floor: try a few percentile cuts only (O(1) each).
     best_gap: tuple[float, float] | None = None
-    for j in range(8, n - 12):
-        highs, lows = vs[j + 1 :], vs[: j + 1]
-        high_med, low_med = median(highs), median(lows)
+    for frac in (0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45):
+        j = int(frac * (n - 1))
+        if j < 8 or j > n - 13:
+            continue
+        lows, highs = vs[: j + 1], vs[j + 1 :]
+        low_med = vs[j // 2]
+        high_med = highs[(len(highs) - 1) // 2]
         if high_med < 2.5 * low_med:
             continue
         if low_med > 3.5 * vmin:
             continue
         if min(highs) < 1.4 * max(lows) and high_med < 3 * low_med:
             continue
-        if mad(lows, low_med) > 0.55 * low_med and max(lows) > 3 * low_med:
+        # Tightness of the low cluster via IQR-ish span.
+        low_q = lows[len(lows) // 4]
+        if lows[-1] > 3 * low_med and (lows[-1] - low_q) > 0.55 * low_med * 2:
             continue
         gap = high_med / low_med
         if best_gap is None or gap > best_gap[0]:
@@ -131,6 +139,13 @@ def classify(timestamps: list[float], values: list[float]) -> tuple[str, float |
     noise = mad(early_vals, base) or 0.04 * base
     need_early = max(2.8 * noise, 0.12 * base)
 
+    # Suffix maxima so each candidate is O(1) in the post length.
+    smax = [0.0] * n
+    smax[-1] = av[-1]
+    for i in range(n - 2, -1, -1):
+        smax[i] = av[i] if av[i] > smax[i + 1] else smax[i + 1]
+    late10 = median(av[-min(10, n) :])
+
     def is_change(k: int) -> bool:
         if at[k - 1] - t0 < 10:
             return False
@@ -140,13 +155,12 @@ def classify(timestamps: list[float], values: list[float]) -> tuple[str, float |
         ref = robust_baseline(local_pre)
         local_noise = mad(local_pre, ref) or 0.04 * ref
         need_local = max(2.8 * local_noise, 0.12 * ref)
-        post = av[k:]
-        w = min(7, len(post))
+        w = min(7, n - k)
         if w < 3:
             return False
-        post_early_m = median(post[:w])
-        late_m = median(post[-min(10, len(post)) :])
-        peak = max(post)
+        post_early = av[k : k + w]
+        post_early_m = median(post_early)
+        peak = smax[k]
         local_ok = post_early_m >= ref + need_local or post_early_m >= ref * 1.18
         early_ok = post_early_m >= base + need_early
         already_high = ref >= base + 0.7 * need_early
@@ -155,17 +169,13 @@ def classify(timestamps: list[float], values: list[float]) -> tuple[str, float |
                 return False
         elif not (local_ok and early_ok):
             return False
-        elev_n = sum(1 for x in post[:w] if x >= ref + 0.55 * need_local)
+        elev_n = sum(1 for x in post_early if x >= ref + 0.55 * need_local)
         if elev_n < max(2, (w + 1) // 2):
             return False
-        elev_persist = late_m >= ref + 0.4 * need_local or median(post) >= ref + 0.5 * need_local
+        elev_persist = late10 >= ref + 0.4 * need_local
         if not already_high:
-            elev_persist = (
-                elev_persist
-                or late_m >= base + 0.5 * need_early
-                or median(post) >= base + 0.6 * need_early
-            )
-        spike_like = peak >= max(ref, base) + need_local and late_m <= ref + 0.45 * (peak - ref)
+            elev_persist = elev_persist or late10 >= base + 0.5 * need_early
+        spike_like = peak >= max(ref, base) + need_local and late10 <= ref + 0.45 * (peak - ref)
         if not elev_persist and not spike_like:
             return False
         if abs(post_early_m - base) / max(base, 1e-9) < 0.12 and post_early_m < base + need_early:
@@ -173,17 +183,15 @@ def classify(timestamps: list[float], values: list[float]) -> tuple[str, float |
         return True
 
     onset_k = None
-    for k in range(6, n - 2):
-        if at[k] <= early_end:
-            continue
-        if is_change(k):
-            onset_k = k
-            break
-    if onset_k is None:
+    for pass_early_gate in (True, False):
         for k in range(6, n - 2):
+            if pass_early_gate and at[k] <= early_end:
+                continue
             if is_change(k):
                 onset_k = k
                 break
+        if onset_k is not None:
+            break
     if onset_k is None:
         return "no_change", None
 
@@ -209,8 +217,15 @@ def classify(timestamps: list[float], values: list[float]) -> tuple[str, float |
     need = max(2.8 * (mad(av[max(0, k - 15) : k], ref) or 0.04 * ref), 0.12 * ref)
     late_m = median(post[-min(12, len(post)) :])
     early_post = median(post[: min(10, len(post))])
-    mid_late = median(post[min(5, len(post) // 4) :]) if len(post) > 5 else median(post)
-    peak = max(post)
+    # Bound classification sorts on long posts.
+    mid_start = min(5, len(post) // 4)
+    mid_slice = post[mid_start:]
+    if len(mid_slice) > 400:
+        step = len(mid_slice) // 400
+        mid_slice = mid_slice[::step]
+    mid_late = median(mid_slice) if mid_slice else median(post)
+    peak = smax[k]
+    post_med = mid_late if len(post) > 40 else median(post)
 
     confirmed = n_pre >= 6 and pre_span >= 10 and n_post >= 7 and post_span >= 14
     if not confirmed:
@@ -228,7 +243,7 @@ def classify(timestamps: list[float], values: list[float]) -> tuple[str, float |
         and late_m < early_post * 0.9
     )
     rising = late_m > early_post * 1.25 and late_m > mid_late * 1.08 and late_m > ref * 1.4
-    if late_m > median(post) * 1.2 and late_m > early_post * 1.2 and late_m > ref * 1.4:
+    if late_m > post_med * 1.2 and late_m > early_post * 1.2 and late_m > ref * 1.4:
         rising = True
     plateau = (
         late_m >= ref * 1.15
